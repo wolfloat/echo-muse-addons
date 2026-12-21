@@ -1,0 +1,1738 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wolfloat <wolfloat@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:24:41 +0900
+Subject: [PATCH] =?UTF-8?q?echo-muse-addons:=20SwitchBot=E3=83=BBHome=20As?=
+ =?UTF-8?q?sistant=20=E9=80=A3=E6=90=BA=E3=81=A8=E7=94=BB=E9=9D=A2?=
+ =?UTF-8?q?=E3=82=AA=E3=83=95=E3=82=92=E8=BF=BD=E5=8A=A0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 追加機能は app/src/main/java/jp/nuits/echomuse/ext/ にまとめ、元のファイルは
+  '// echo-muse-addons' の付いた数行のフックだけを変更
+- SwitchBot: switchbot.list_devices / switchbot.command / switchbot.status
+- Home Assistant: homeassistant.list / homeassistant.call（URL とトークンは ADB で設定）
+- 画面オフ: 待受画面上部のボタン（予定があると印、長押しで一覧）、
+  display.screen_off / display.screen_on（会話中の依頼は会話の終了後に実行）、
+  曜日つきの自動オフ予定を最大 3 件（display.add_off_schedule ほか）
+---
+ app/src/main/AndroidManifest.xml              |   1 +
+ .../nuits/echomuse/ext/EchoMuseExtensions.kt  | 109 ++++++
+ .../nuits/echomuse/ext/HomeAssistantClient.kt | 208 ++++++++++++
+ .../nuits/echomuse/ext/HomeAssistantModule.kt |  92 +++++
+ .../jp/nuits/echomuse/ext/ScreenControl.kt    | 319 ++++++++++++++++++
+ .../jp/nuits/echomuse/ext/ScreenModule.kt     | 126 +++++++
+ .../jp/nuits/echomuse/ext/ScreenOffButton.kt  |  77 +++++
+ .../jp/nuits/echomuse/ext/ScreenOffOverlay.kt |  63 ++++
+ .../jp/nuits/echomuse/ext/SwitchBotClient.kt  | 215 ++++++++++++
+ .../jp/nuits/echomuse/ext/SwitchBotModule.kt  |  88 +++++
+ .../nuits/echomuse/service/EchoMuseService.kt |  16 +-
+ .../java/jp/nuits/echomuse/ui/MainActivity.kt |   8 +-
+ .../jp/nuits/echomuse/ui/StandbyMotion.kt     |   2 +-
+ app/src/main/res/drawable/ic_screen_off.xml   |   5 +
+ .../echomuse/ext/EchoMuseExtensionsTest.kt    | 125 +++++++
+ scripts/set-homeassistant.ps1                 |  36 ++
+ scripts/set-switchbot.ps1                     |  29 ++
+ 17 files changed, 1514 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/EchoMuseExtensions.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantClient.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantModule.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/ScreenControl.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/ScreenModule.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/ScreenOffButton.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/ScreenOffOverlay.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/SwitchBotClient.kt
+ create mode 100644 app/src/main/java/jp/nuits/echomuse/ext/SwitchBotModule.kt
+ create mode 100644 app/src/main/res/drawable/ic_screen_off.xml
+ create mode 100644 app/src/test/java/jp/nuits/echomuse/ext/EchoMuseExtensionsTest.kt
+ create mode 100644 scripts/set-homeassistant.ps1
+ create mode 100644 scripts/set-switchbot.ps1
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 11035ab..2f8a6c5 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -28,6 +28,7 @@
+         android:allowBackup="false"
+         android:icon="@drawable/ic_launcher"
+         android:label="Echo Muse"
++        android:usesCleartextTraffic="true"
+         android:supportsRtl="true"
+         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+ 
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/EchoMuseExtensions.kt b/app/src/main/java/jp/nuits/echomuse/ext/EchoMuseExtensions.kt
+new file mode 100644
+index 0000000..e51a131
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/EchoMuseExtensions.kt
+@@ -0,0 +1,109 @@
++package jp.nuits.echomuse.ext
++
++import android.content.Context
++import android.content.Intent
++import android.util.Log
++import org.json.JSONObject
++
++/**
++ * Optional add-on features for Echo Muse (SwitchBot, Home Assistant, screen off).
++ *
++ * Everything lives in this package. The upstream app only calls into
++ * [EchoMuseExtensions] from a few hook points, so the add-ons can be kept as a
++ * small patch on top of https://github.com/nuitsjp/echo-muse.
++ */
++interface ExtensionModule {
++    /** Markdown lines appended to the device guide that Muse reads. */
++    val guide: String
++
++    /** Muse command name -> commands_v2 schema ({description, required, optional}). */
++    val commands: Map<String, JSONObject>
++
++    fun initialize(context: Context) {}
++
++    /** Runs on a background thread. Return {"ok": true, "payload": ...} or {"ok": false, "error": ...}. */
++    fun execute(context: Context, name: String, params: JSONObject): JSONObject
++
++    /** Handle an ADB admin broadcast. Return (resultCode, resultData), or null if not ours. */
++    fun onAdminCommand(context: Context, action: String, intent: Intent): Pair<Int, String>? = null
++}
++
++object EchoMuseExtensions {
++    private const val TAG = "EchoMuseExt"
++
++    private val modules: List<ExtensionModule> = listOf(
++        SwitchBotModule,
++        HomeAssistantModule,
++        ScreenModule,
++    )
++
++    @Volatile private var initialized = false
++
++    fun initialize(context: Context) {
++        if (initialized) return
++        synchronized(this) {
++            if (initialized) return
++            initialized = true
++            val app = context.applicationContext
++            for (m in modules) {
++                try {
++                    m.initialize(app)
++                } catch (e: Exception) {
++                    Log.w(TAG, "init ${m.javaClass.simpleName} failed: ${e.message}")
++                }
++            }
++        }
++    }
++
++    fun guide(): String = modules.joinToString("") { "\n" + it.guide.trimEnd() }
++
++    fun commands(): Map<String, JSONObject> {
++        val out = LinkedHashMap<String, JSONObject>()
++        for (m in modules) out.putAll(m.commands)
++        return out
++    }
++
++    /** Names of all add-on commands, for `when (name) { in commandNames -> ... }`. */
++    val commandNames: Set<String> by lazy { commands().keys }
++
++    fun execute(context: Context, name: String, params: JSONObject): JSONObject {
++        val m = modules.firstOrNull { name in it.commands }
++            ?: return error("unknown command: $name")
++        return try {
++            m.execute(context.applicationContext, name, params)
++        } catch (e: Exception) {
++            Log.w(TAG, "$name failed: ${e.message}")
++            error((e.message ?: "command failed").take(300))
++        }
++    }
++
++    fun onAdminCommand(context: Context, intent: Intent): Pair<Int, String>? {
++        val action = intent.action ?: return null
++        for (m in modules) {
++            val r = m.onAdminCommand(context.applicationContext, action, intent)
++            if (r != null) return r
++        }
++        return null
++    }
++
++    // ---- small helpers shared by modules ----
++
++    internal fun ok(payload: Any = JSONObject()): JSONObject = JSONObject().put("ok", true).put("payload", payload)
++
++    internal fun error(message: String): JSONObject = JSONObject().put("ok", false).put("error", message)
++
++    internal fun stringParam(description: String): JSONObject =
++        JSONObject().put("type", "string").put("description", description)
++
++    internal fun command(
++        description: String,
++        required: Map<String, JSONObject> = emptyMap(),
++        optional: Map<String, JSONObject> = emptyMap(),
++    ): JSONObject {
++        val req = JSONObject()
++        for ((k, v) in required) req.put(k, v)
++        val opt = JSONObject()
++        for ((k, v) in optional) opt.put(k, v)
++        return JSONObject().put("description", description).put("required", req).put("optional", opt)
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantClient.kt b/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantClient.kt
+new file mode 100644
+index 0000000..2e8e49b
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantClient.kt
+@@ -0,0 +1,208 @@
++package jp.nuits.echomuse.ext
++
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.File
++import java.net.URI
++import java.util.concurrent.TimeUnit
++
++/**
++ * Home Assistant REST API client.
++ *
++ * The base URL and long-lived access token are never compiled into the APK. They are set
++ * over ADB (ACTION_SET_HOMEASSISTANT) and stored in the app's private files dir.
++ * Plain http:// is accepted only for hosts on the local network (private IPv4, *.local,
++ * *.lan, *.home.arpa, or single-label names); anything else must use https://.
++ *
++ * Only the domains in [ALLOWED_DOMAINS] can be listed or controlled.
++ */
++object HomeAssistantClient {
++    private const val CRED_FILE = "homeassistant.json"
++
++    val ALLOWED_DOMAINS = setOf("light", "switch", "remote", "media_player")
++
++    private val SERVICE_RE = Regex("^[a-z0-9_]+$")
++    private val OBJECT_ID_RE = Regex("^[a-z0-9_]+$")
++    private val TOKEN_RE = Regex("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")
++
++    /** Service-data keys that would widen the target beyond the single given entity. */
++    private val TARGET_KEYS = setOf("entity_id", "device_id", "area_id", "floor_id", "label_id")
++
++    private val http = OkHttpClient.Builder()
++        .connectTimeout(5, TimeUnit.SECONDS)
++        .readTimeout(15, TimeUnit.SECONDS)
++        .callTimeout(20, TimeUnit.SECONDS)
++        .build()
++
++    @Volatile private var token: String? = null
++    @Volatile private var baseUrl: String? = null
++
++    private fun credFile(filesDir: File) = File(filesDir, CRED_FILE)
++
++    @Synchronized
++    fun load(filesDir: File) {
++        if (token != null) return
++        val f = credFile(filesDir)
++        if (!f.isFile) return
++        try {
++            val j = JSONObject(f.readText(Charsets.UTF_8))
++            token = j.optString("token").ifBlank { null }
++            baseUrl = j.optString("url").ifBlank { null }
++        } catch (_: Exception) {
++        }
++    }
++
++    /** Validate and normalize a base URL such as http://homeassistant.local:8123 (scheme://host[:port] only). */
++    internal fun normalizeUrl(raw: String): String {
++        val uri = try {
++            URI(raw.trim().trimEnd('/'))
++        } catch (_: Exception) {
++            throw IllegalArgumentException("invalid URL")
++        }
++        val scheme = uri.scheme?.lowercase()
++        if (scheme != "http" && scheme != "https") throw IllegalArgumentException("URL must start with http:// or https://")
++        val host = uri.host?.lowercase() ?: throw IllegalArgumentException("URL must include a host")
++        if (!uri.rawPath.isNullOrEmpty() || uri.rawQuery != null || uri.rawFragment != null || uri.rawUserInfo != null) {
++            throw IllegalArgumentException("URL must be only scheme://host[:port]")
++        }
++        if (scheme == "http" && !isLocalHost(host)) {
++            throw IllegalArgumentException("http:// is only allowed for local network hosts; use https://")
++        }
++        val port = if (uri.port > 0) ":${uri.port}" else ""
++        return "$scheme://$host$port"
++    }
++
++    internal fun isLocalHost(host: String): Boolean {
++        val h = host.lowercase()
++        if (h.contains(':') || h.contains('[')) return false
++        if (h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) return true
++        val parts = h.split('.')
++        if (parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }) {
++            val a = parts[0].toInt()
++            val b = parts[1].toInt()
++            return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
++        }
++        return parts.size == 1 && h.isNotEmpty() && h.all { it.isLetterOrDigit() || it == '-' }
++    }
++
++    @Synchronized
++    fun saveConfig(filesDir: File, newUrl: String, newToken: String): Result<String> {
++        val t = newToken.trim()
++        if (t.length < 32 || !TOKEN_RE.matches(t)) {
++            return Result.failure(IllegalArgumentException("Home Assistant token looks invalid (expected a long-lived access token)"))
++        }
++        val url = try {
++            normalizeUrl(newUrl)
++        } catch (e: IllegalArgumentException) {
++            return Result.failure(e)
++        }
++        return try {
++            val f = credFile(filesDir)
++            f.writeText(JSONObject().put("url", url).put("token", t).toString(), Charsets.UTF_8)
++            f.setReadable(false, false); f.setReadable(true, true)
++            f.setWritable(false, false); f.setWritable(true, true)
++            token = t
++            baseUrl = url
++            Result.success("$url ${t.take(4)}••••${t.takeLast(4)}")
++        } catch (e: Exception) {
++            Result.failure(e)
++        }
++    }
++
++    @Synchronized
++    fun clearConfig(filesDir: File) {
++        credFile(filesDir).delete()
++        token = null
++        baseUrl = null
++    }
++
++    val isConfigured: Boolean
++        get() = !token.isNullOrBlank() && !baseUrl.isNullOrBlank()
++
++    private fun domainOf(entityId: String): String = entityId.substringBefore('.', "")
++
++    private fun call(method: String, path: String, body: JSONObject? = null): String {
++        val tok = token ?: throw IllegalStateException("Home Assistant is not configured")
++        val base = baseUrl ?: throw IllegalStateException("Home Assistant is not configured")
++        val reqBody = body?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType())
++        val req = Request.Builder()
++            .url(base + path)
++            .header("Authorization", "Bearer $tok")
++            .header("Content-Type", "application/json; charset=utf-8")
++            .method(method, reqBody)
++            .build()
++        http.newCall(req).execute().use { resp ->
++            val text = resp.body?.string().orEmpty()
++            if (resp.isSuccessful) return text
++            if (resp.code == 401) throw IllegalStateException("Home Assistant HTTP 401 (check token)")
++            val msg = try {
++                JSONObject(text).optString("message")
++            } catch (_: Exception) {
++                text
++            }.take(200)
++            throw IllegalStateException("Home Assistant HTTP ${resp.code}" + if (msg.isNotBlank()) ": $msg" else "")
++        }
++    }
++
++    // ---- API ----
++
++    /** Entities of the allowed domains: entity_id, name (friendly_name) and state. */
++    fun listEntities(): JSONObject {
++        val arr = JSONArray(call("GET", "/api/states"))
++        val items = mutableListOf<JSONObject>()
++        for (i in 0 until arr.length()) {
++            val s = arr.optJSONObject(i) ?: continue
++            val id = s.optString("entity_id")
++            if (domainOf(id) !in ALLOWED_DOMAINS) continue
++            val name = s.optJSONObject("attributes")?.optString("friendly_name").orEmpty().ifBlank { id }
++            items.add(
++                JSONObject()
++                    .put("entity_id", id)
++                    .put("name", name)
++                    .put("state", s.optString("state"))
++            )
++        }
++        items.sortBy { it.optString("entity_id") }
++        return JSONObject().put("entities", JSONArray(items))
++    }
++
++    /** POST /api/services/{domain}/{service} targeting exactly one entity of that domain. */
++    fun callService(domain: String, service: String, entityId: String, data: JSONObject?): JSONObject {
++        val d = domain.trim()
++        val svc = service.trim()
++        val id = entityId.trim()
++        if (d !in ALLOWED_DOMAINS) {
++            throw IllegalArgumentException("domain '$d' is not allowed (allowed: ${ALLOWED_DOMAINS.joinToString()})")
++        }
++        if (!SERVICE_RE.matches(svc)) throw IllegalArgumentException("invalid service: '$svc'")
++        if (domainOf(id) != d || !OBJECT_ID_RE.matches(id.substringAfter('.'))) {
++            throw IllegalArgumentException("entity_id must be '$d.<object_id>' (call homeassistant.list)")
++        }
++        val body = JSONObject()
++        data?.keys()?.forEach { k -> if (k !in TARGET_KEYS) body.put(k, data.get(k)) }
++        body.put("entity_id", id)
++
++        val text = call("POST", "/api/services/$d/$svc", body)
++        // Response is the list of states changed while the service ran; report only allowed domains.
++        val changed = JSONArray()
++        try {
++            val arr = JSONArray(text)
++            for (i in 0 until arr.length()) {
++                val s = arr.optJSONObject(i) ?: continue
++                val cid = s.optString("entity_id")
++                if (domainOf(cid) !in ALLOWED_DOMAINS) continue
++                changed.put(JSONObject().put("entity_id", cid).put("state", s.optString("state")))
++            }
++        } catch (_: Exception) {
++        }
++        return JSONObject()
++            .put("domain", d)
++            .put("service", svc)
++            .put("entity_id", id)
++            .put("changed", changed)
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantModule.kt b/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantModule.kt
+new file mode 100644
+index 0000000..2a20787
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/HomeAssistantModule.kt
+@@ -0,0 +1,92 @@
++package jp.nuits.echomuse.ext
++
++import android.content.Context
++import android.content.Intent
++import jp.nuits.echomuse.ext.EchoMuseExtensions.command
++import jp.nuits.echomuse.ext.EchoMuseExtensions.stringParam
++import org.json.JSONObject
++
++/** Muse commands for lights, switches, remotes and media players through the user's Home Assistant. */
++object HomeAssistantModule : ExtensionModule {
++    const val ACTION_SET = "jp.nuits.echomuse.ACTION_SET_HOMEASSISTANT"
++    const val ACTION_CLEAR = "jp.nuits.echomuse.ACTION_CLEAR_HOMEASSISTANT"
++
++    override val guide = """
++- Controls lights, switches, remotes and media players through the user's Home Assistant:
++  call `homeassistant.list` first to learn entity_id, name and current state,
++  then `homeassistant.call` with domain, service and entity_id (e.g. `light` / `turn_on` / `light.living`).
++  Only the domains `light`, `switch`, `remote` and `media_player` are available.
++  Typical services: `turn_on`, `turn_off`, `toggle`; `light.turn_on` data `{"brightness_pct": 50}`;
++  `media_player.volume_set` data `{"volume_level": 0.3}`, `media_play`, `media_pause`;
++  `remote.send_command` data `{"command": "<button>"}`."""
++
++    override val commands: Map<String, JSONObject> by lazy {
++        mapOf(
++            "homeassistant.list" to command(
++                "List Home Assistant entities in the light, switch, remote and media_player domains (entity_id, name, state).",
++            ),
++            "homeassistant.call" to command(
++                "Call a Home Assistant service on one entity (POST /api/services/{domain}/{service}). Only light, switch, remote and media_player domains are allowed.",
++                required = mapOf(
++                    "domain" to stringParam("One of: light, switch, remote, media_player. Must match the entity_id prefix."),
++                    "service" to stringParam("Service name such as turn_on, turn_off, toggle, volume_set, media_play, send_command."),
++                    "entity_id" to stringParam("Target entity_id from homeassistant.list, e.g. light.living."),
++                ),
++                optional = mapOf(
++                    "data" to stringParam("Extra service data as a JSON object string, e.g. {\"brightness_pct\": 50}. entity_id/area_id/device_id in data are ignored."),
++                ),
++            ),
++        )
++    }
++
++    override fun initialize(context: Context) {
++        HomeAssistantClient.load(context.filesDir)
++    }
++
++    override fun execute(context: Context, name: String, params: JSONObject): JSONObject {
++        HomeAssistantClient.load(context.filesDir)
++        if (!HomeAssistantClient.isConfigured) {
++            return EchoMuseExtensions.error("Home Assistant is not configured on this Echo Show (URL/token not set)")
++        }
++        val payload = when (name) {
++            "homeassistant.list" -> HomeAssistantClient.listEntities()
++            else -> {
++                // data may arrive as a JSON object or as a JSON object string.
++                val data: JSONObject? = when (val raw = if (params.isNull("data")) null else params.opt("data")) {
++                    null -> null
++                    is JSONObject -> raw
++                    is String -> if (raw.isBlank()) null else try {
++                        JSONObject(raw)
++                    } catch (_: Exception) {
++                        throw IllegalArgumentException("data must be a JSON object")
++                    }
++                    else -> throw IllegalArgumentException("data must be a JSON object")
++                }
++                HomeAssistantClient.callService(
++                    params.optString("domain", ""),
++                    params.optString("service", ""),
++                    params.optString("entity_id", ""),
++                    data,
++                )
++            }
++        }
++        return EchoMuseExtensions.ok(payload)
++    }
++
++    override fun onAdminCommand(context: Context, action: String, intent: Intent): Pair<Int, String>? =
++        when (action) {
++            ACTION_SET -> {
++                val res = HomeAssistantClient.saveConfig(
++                    context.filesDir,
++                    intent.getStringExtra("url") ?: "",
++                    intent.getStringExtra("token") ?: "",
++                )
++                if (res.isSuccess) 0 to "OK: Home Assistant ${res.getOrNull()}" else 1 to "ERROR: ${res.exceptionOrNull()?.message}"
++            }
++            ACTION_CLEAR -> {
++                HomeAssistantClient.clearConfig(context.filesDir)
++                0 to "OK: Home Assistant settings cleared"
++            }
++            else -> null
++        }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/ScreenControl.kt b/app/src/main/java/jp/nuits/echomuse/ext/ScreenControl.kt
+new file mode 100644
+index 0000000..3989398
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/ScreenControl.kt
+@@ -0,0 +1,319 @@
++package jp.nuits.echomuse.ext
++
++import android.content.Context
++import android.os.SystemClock
++import android.util.Log
++import jp.nuits.echomuse.service.CallPhase
++import jp.nuits.echomuse.service.EchoMuseRuntime
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.File
++import java.time.DayOfWeek
++import java.time.LocalDateTime
++
++/**
++ * "Screen off" for the Echo Show standby screen.
++ *
++ * The screen is blanked by a black overlay with the window brightness at its minimum, so
++ * Hey Muse keeps listening and a touch brings the screen back. A voice call always wakes it.
++ * A screen-off request made during a call (e.g. by voice) is carried out when the call ends.
++ * Up to [MAX_SCHEDULES] schedules blank the screen automatically (e.g. every day 23:00-07:00,
++ * weekdays 13:00-14:00); if the user wakes it during a schedule, it blanks again after
++ * [IDLE_BEFORE_REBLANK_MS] without touches.
++ */
++object ScreenControl {
++    private const val TAG = "EchoMuseScreen"
++    private const val FILE = "screen_off_schedule.json"
++    const val IDLE_BEFORE_REBLANK_MS = 60_000L
++    const val MAX_SCHEDULES = 3
++    private const val TICK_MS = 15_000L
++
++    /**
++     * One screen-off window. [days] are the days on which the window starts (empty = every day);
++     * an overnight window (end <= start) continues into the next morning.
++     */
++    data class Schedule(val startMinute: Int, val endMinute: Int, val days: Set<DayOfWeek> = emptySet()) {
++        private fun startsOn(day: DayOfWeek) = days.isEmpty() || day in days
++
++        fun contains(day: DayOfWeek, minuteOfDay: Int): Boolean =
++            if (startMinute < endMinute) {
++                startsOn(day) && minuteOfDay in startMinute until endMinute
++            } else {
++                (startsOn(day) && minuteOfDay >= startMinute) || (startsOn(day.minus(1)) && minuteOfDay < endMinute)
++            }
++
++        fun toJson(): JSONObject = JSONObject()
++            .put("start", format(startMinute))
++            .put("end", format(endMinute))
++            .put("days", formatDaysEn(days))
++
++        fun label(): String = "${formatDaysJa(days)} ${format(startMinute)}〜${format(endMinute)}"
++    }
++
++    private val _screenOff = MutableStateFlow(false)
++    val screenOff: StateFlow<Boolean> = _screenOff.asStateFlow()
++
++    private val _schedules = MutableStateFlow<List<Schedule>>(emptyList())
++    val schedulesState: StateFlow<List<Schedule>> = _schedules.asStateFlow()
++    val schedules: List<Schedule>
++        get() = _schedules.value
++
++    @Volatile private var offBySchedule = false
++    @Volatile private var offAfterCall = false
++    @Volatile private var lastActivityMs = SystemClock.elapsedRealtime()
++    private var filesDir: File? = null
++    private var started = false
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
++
++    @Synchronized
++    fun initialize(context: Context) {
++        if (started) return
++        started = true
++        filesDir = context.filesDir
++        _schedules.value = loadSchedules()
++        scope.launch {
++            EchoMuseRuntime.state
++                .map { it.callPhase != CallPhase.IDLE }
++                .distinctUntilChanged()
++                .collect { inCall ->
++                    if (inCall) {
++                        wake()
++                    } else if (offAfterCall) {
++                        offAfterCall = false
++                        offBySchedule = false
++                        _screenOff.value = true
++                    }
++                }
++        }
++        scope.launch {
++            while (isActive) {
++                try {
++                    tick()
++                } catch (e: Exception) {
++                    Log.w(TAG, "tick failed: ${e.message}")
++                }
++                delay(TICK_MS)
++            }
++        }
++    }
++
++    private val inCall: Boolean
++        get() = EchoMuseRuntime.state.value.callPhase != CallPhase.IDLE
++
++    /**
++     * Blank the screen. During a call the request is remembered and carried out when the call ends.
++     * @return true if the screen went off now, false if it will go off after the call.
++     */
++    fun turnOff(): Boolean {
++        if (inCall) {
++            offAfterCall = true
++            return false
++        }
++        offAfterCall = false
++        offBySchedule = false
++        _screenOff.value = true
++        return true
++    }
++
++    /** Turn the screen on and cancel a pending "off after the call". */
++    fun turnOn() {
++        offAfterCall = false
++        wake()
++    }
++
++    fun wake() {
++        lastActivityMs = SystemClock.elapsedRealtime()
++        _screenOff.value = false
++    }
++
++    @Volatile private var swallowingGesture = false
++
++    /**
++     * Call from Activity.dispatchTouchEvent with event.actionMasked.
++     * Records user activity; a gesture that starts on a blank screen wakes it and is consumed
++     * (returns true) so it does not also press whatever is underneath.
++     */
++    fun consumeTouch(actionMasked: Int): Boolean {
++        if (actionMasked == android.view.MotionEvent.ACTION_DOWN) {
++            lastActivityMs = SystemClock.elapsedRealtime()
++            if (_screenOff.value) {
++                swallowingGesture = true
++                wake()
++                return true
++            }
++            swallowingGesture = false
++            return false
++        }
++        if (!swallowingGesture) return false
++        if (actionMasked == android.view.MotionEvent.ACTION_UP || actionMasked == android.view.MotionEvent.ACTION_CANCEL) {
++            swallowingGesture = false
++        }
++        return true
++    }
++
++    private fun tick() {
++        val now = LocalDateTime.now()
++        val minute = now.hour * 60 + now.minute
++        val inWindow = schedules.any { it.contains(now.dayOfWeek, minute) }
++        if (inWindow) {
++            val idle = SystemClock.elapsedRealtime() - lastActivityMs >= IDLE_BEFORE_REBLANK_MS
++            if (!_screenOff.value && idle && !inCall) {
++                offBySchedule = true
++                _screenOff.value = true
++            }
++        } else if (offBySchedule) {
++            offBySchedule = false
++            if (_screenOff.value) wake()
++        }
++    }
++
++    @Synchronized
++    fun addSchedule(start: String, end: String, days: String?): Schedule {
++        val s = Schedule(parse(start), parse(end), parseDays(days))
++        if (s.startMinute == s.endMinute) throw IllegalArgumentException("start and end must differ")
++        val current = schedules
++        if (current.any { it == s }) throw IllegalArgumentException("the same schedule already exists")
++        if (current.size >= MAX_SCHEDULES) {
++            throw IllegalArgumentException("up to $MAX_SCHEDULES schedules; remove one first")
++        }
++        lastActivityMs = SystemClock.elapsedRealtime()
++        updateSchedules(current + s)
++        return s
++    }
++
++    /** Remove the schedule with the 1-based [number] shown by [status] / the long-press hint. */
++    @Synchronized
++    fun removeSchedule(number: Int): Schedule {
++        val current = schedules
++        if (number !in 1..current.size) throw IllegalArgumentException("no schedule #$number")
++        val removed = current[number - 1]
++        updateSchedules(current.filterIndexed { i, _ -> i != number - 1 })
++        return removed
++    }
++
++    @Synchronized
++    fun clearSchedules() {
++        updateSchedules(emptyList())
++    }
++
++    private fun updateSchedules(list: List<Schedule>) {
++        _schedules.value = list
++        saveSchedules(list)
++        // If the screen was blanked by a schedule that no longer applies, the next tick turns it back on.
++        tick()
++    }
++
++    fun status(): JSONObject {
++        val arr = JSONArray()
++        schedules.forEachIndexed { i, s -> arr.put(s.toJson().put("number", i + 1)) }
++        return JSONObject()
++            .put("screen_off", _screenOff.value)
++            .put("off_after_call", offAfterCall)
++            .put("schedules", arr)
++            .put("max_schedules", MAX_SCHEDULES)
++    }
++
++    /** Japanese list of the schedules for the on-screen hint. */
++    fun scheduleText(): String {
++        val list = schedules
++        if (list.isEmpty()) return "画面オフの時間指定はありません"
++        return "画面オフの時間指定\n" + list.mapIndexed { i, s -> "${i + 1}. ${s.label()}" }.joinToString("\n")
++    }
++
++    // ---- persistence & parsing ----
++
++    private fun loadSchedules(): List<Schedule> {
++        val f = filesDir?.let { File(it, FILE) } ?: return emptyList()
++        if (!f.isFile) return emptyList()
++        return try {
++            val text = f.readText(Charsets.UTF_8).trim()
++            val arr = if (text.startsWith("[")) JSONArray(text) else JSONArray().put(JSONObject(text)) // v1: single object
++            (0 until arr.length()).mapNotNull { i ->
++                val j = arr.optJSONObject(i) ?: return@mapNotNull null
++                try {
++                    Schedule(parse(j.getString("start")), parse(j.getString("end")), parseDays(j.optString("days", "")))
++                } catch (_: Exception) {
++                    null
++                }
++            }.take(MAX_SCHEDULES)
++        } catch (_: Exception) {
++            emptyList()
++        }
++    }
++
++    private fun saveSchedules(list: List<Schedule>) {
++        val f = filesDir?.let { File(it, FILE) } ?: return
++        if (list.isEmpty()) {
++            f.delete()
++        } else {
++            val arr = JSONArray()
++            list.forEach { arr.put(it.toJson()) }
++            f.writeText(arr.toString(), Charsets.UTF_8)
++        }
++    }
++
++    private val DAY_KEYS = mapOf(
++        "mon" to DayOfWeek.MONDAY, "tue" to DayOfWeek.TUESDAY, "wed" to DayOfWeek.WEDNESDAY,
++        "thu" to DayOfWeek.THURSDAY, "fri" to DayOfWeek.FRIDAY, "sat" to DayOfWeek.SATURDAY, "sun" to DayOfWeek.SUNDAY,
++    )
++    private val WEEKDAYS = setOf(DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY)
++    private val WEEKENDS = setOf(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
++    private val JA_DAYS = mapOf(
++        DayOfWeek.MONDAY to "月", DayOfWeek.TUESDAY to "火", DayOfWeek.WEDNESDAY to "水", DayOfWeek.THURSDAY to "木",
++        DayOfWeek.FRIDAY to "金", DayOfWeek.SATURDAY to "土", DayOfWeek.SUNDAY to "日",
++    )
++
++    /** "daily" / "" -> every day; "weekdays", "weekends", or a comma list such as "mon,wed,fri". */
++    internal fun parseDays(raw: String?): Set<DayOfWeek> {
++        val text = raw?.trim()?.lowercase().orEmpty()
++        if (text.isEmpty() || text == "daily" || text == "everyday" || text == "every day" || text == "all") return emptySet()
++        val out = mutableSetOf<DayOfWeek>()
++        for (token in text.split(',', ' ', '/').map { it.trim() }.filter { it.isNotEmpty() }) {
++            when (token) {
++                "weekdays", "weekday" -> out += WEEKDAYS
++                "weekends", "weekend" -> out += WEEKENDS
++                else -> out += DAY_KEYS[token.take(3)]
++                    ?: throw IllegalArgumentException("unknown day '$token' (use mon..sun, weekdays, weekends or daily)")
++            }
++        }
++        return if (out.size == 7) emptySet() else out
++    }
++
++    private fun ordered(days: Set<DayOfWeek>) = DayOfWeek.values().filter { it in days }
++
++    internal fun formatDaysEn(days: Set<DayOfWeek>): String = when {
++        days.isEmpty() -> "daily"
++        days == WEEKDAYS -> "weekdays"
++        days == WEEKENDS -> "weekends"
++        else -> ordered(days).joinToString(",") { it.name.take(3).lowercase() }
++    }
++
++    internal fun formatDaysJa(days: Set<DayOfWeek>): String = when {
++        days.isEmpty() -> "毎日"
++        days == WEEKDAYS -> "平日"
++        days == WEEKENDS -> "土日"
++        else -> ordered(days).joinToString("・") { JA_DAYS.getValue(it) }
++    }
++
++    internal fun parse(hhmm: String): Int {
++        val m = Regex("^\\s*(\\d{1,2}):(\\d{2})\\s*$").matchEntire(hhmm)
++            ?: throw IllegalArgumentException("time must be HH:MM (24-hour), got '$hhmm'")
++        val h = m.groupValues[1].toInt()
++        val min = m.groupValues[2].toInt()
++        if (h !in 0..23 || min !in 0..59) throw IllegalArgumentException("time out of range: '$hhmm'")
++        return h * 60 + min
++    }
++
++    internal fun format(minuteOfDay: Int): String = "%02d:%02d".format(minuteOfDay / 60, minuteOfDay % 60)
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/ScreenModule.kt b/app/src/main/java/jp/nuits/echomuse/ext/ScreenModule.kt
+new file mode 100644
+index 0000000..79c8759
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/ScreenModule.kt
+@@ -0,0 +1,126 @@
++package jp.nuits.echomuse.ext
++
++import android.content.Context
++import android.content.Intent
++import jp.nuits.echomuse.ext.EchoMuseExtensions.command
++import jp.nuits.echomuse.ext.EchoMuseExtensions.stringParam
++import org.json.JSONObject
++
++/** Muse commands to blank / wake the Echo Show screen and to manage screen-off schedules. */
++object ScreenModule : ExtensionModule {
++    const val ACTION_OFF = "jp.nuits.echomuse.ACTION_SCREEN_OFF"
++    const val ACTION_ON = "jp.nuits.echomuse.ACTION_SCREEN_ON"
++    const val ACTION_ADD_SCHEDULE = "jp.nuits.echomuse.ACTION_ADD_SCREEN_SCHEDULE"
++    const val ACTION_REMOVE_SCHEDULE = "jp.nuits.echomuse.ACTION_REMOVE_SCREEN_SCHEDULE"
++    const val ACTION_CLEAR_SCHEDULE = "jp.nuits.echomuse.ACTION_CLEAR_SCREEN_SCHEDULE"
++
++    override val guide = """
++- Use `display.screen_off` to turn the screen off (blank) and `display.screen_on` to turn it back on.
++  If `display.screen_off` returns `deferred: true`, the screen turns off as soon as this conversation ends; tell the user so.
++  Hey Muse keeps working while the screen is off; a touch or a voice call turns it back on.
++  `display.set_brightness` 0 is only minimum brightness, so use `display.screen_off` when the user asks to turn the screen off.
++- Screen-off schedules (up to ${ScreenControl.MAX_SCHEDULES}) turn the screen off automatically:
++  `display.add_off_schedule` with 24-hour `start` / `end` (e.g. `23:00` / `07:00`, overnight allowed) and optional `days`
++  (`daily`, `weekdays`, `weekends`, or a list like `mon,wed,fri`; days are when the window starts);
++  `display.screen_status` lists them with their numbers; `display.remove_off_schedule` removes one by number;
++  `display.clear_off_schedules` removes all. To change a schedule, remove it and add the new one.
++  Always set screen-off times on the Echo Show itself with these schedule commands."""
++
++    override val commands: Map<String, JSONObject> by lazy {
++        mapOf(
++            "display.screen_off" to command("Turn the Echo Show screen off (blank). During a conversation it turns off when the conversation ends (deferred: true). Hey Muse keeps listening; touch or a call turns it back on."),
++            "display.screen_on" to command("Turn the Echo Show screen back on."),
++            "display.add_off_schedule" to command(
++                "Add a schedule that turns the screen off automatically between start and end (local time). Up to ${ScreenControl.MAX_SCHEDULES} schedules.",
++                required = mapOf(
++                    "start" to stringParam("Start time, 24-hour HH:MM, e.g. 23:00."),
++                    "end" to stringParam("End time, 24-hour HH:MM, e.g. 07:00. May be earlier than start (overnight)."),
++                ),
++                optional = mapOf(
++                    "days" to stringParam("Days the window starts: daily (default), weekdays, weekends, or a comma list such as mon,wed,fri."),
++                ),
++            ),
++            "display.remove_off_schedule" to command(
++                "Remove one screen-off schedule by its number from display.screen_status.",
++                required = mapOf("number" to stringParam("Schedule number, e.g. 1.")),
++            ),
++            "display.clear_off_schedules" to command("Remove all screen-off schedules."),
++            "display.screen_status" to command("Report whether the screen is off and list the screen-off schedules with their numbers."),
++        )
++    }
++
++    override fun initialize(context: Context) {
++        ScreenControl.initialize(context)
++    }
++
++    override fun execute(context: Context, name: String, params: JSONObject): JSONObject {
++        ScreenControl.initialize(context)
++        return when (name) {
++            "display.screen_off" -> {
++                val now = ScreenControl.turnOff()
++                val payload = ScreenControl.status().put("deferred", !now)
++                if (!now) payload.put("message", "The screen will turn off when this conversation ends.")
++                EchoMuseExtensions.ok(payload)
++            }
++            "display.screen_on" -> {
++                ScreenControl.turnOn()
++                EchoMuseExtensions.ok(ScreenControl.status())
++            }
++            "display.add_off_schedule" -> {
++                ScreenControl.addSchedule(
++                    params.optString("start", ""),
++                    params.optString("end", ""),
++                    if (params.isNull("days")) null else params.optString("days", ""),
++                )
++                EchoMuseExtensions.ok(ScreenControl.status())
++            }
++            "display.remove_off_schedule" -> {
++                ScreenControl.removeSchedule(parseNumber(params.opt("number")))
++                EchoMuseExtensions.ok(ScreenControl.status())
++            }
++            "display.clear_off_schedules" -> {
++                ScreenControl.clearSchedules()
++                EchoMuseExtensions.ok(ScreenControl.status())
++            }
++            else -> EchoMuseExtensions.ok(ScreenControl.status())
++        }
++    }
++
++    private fun parseNumber(raw: Any?): Int = when (raw) {
++        is Number -> raw.toInt()
++        is String -> raw.trim().removePrefix("#").toIntOrNull()
++        else -> null
++    } ?: throw IllegalArgumentException("number must be a schedule number such as 1")
++
++    override fun onAdminCommand(context: Context, action: String, intent: Intent): Pair<Int, String>? {
++        ScreenControl.initialize(context)
++        return try {
++            when (action) {
++                ACTION_OFF -> if (ScreenControl.turnOff()) 0 to "OK: screen off" else 0 to "OK: screen off after the call"
++                ACTION_ON -> {
++                    ScreenControl.turnOn()
++                    0 to "OK: screen on"
++                }
++                ACTION_ADD_SCHEDULE -> {
++                    ScreenControl.addSchedule(
++                        intent.getStringExtra("start") ?: "",
++                        intent.getStringExtra("end") ?: "",
++                        intent.getStringExtra("days"),
++                    )
++                    0 to "OK: ${ScreenControl.status()}"
++                }
++                ACTION_REMOVE_SCHEDULE -> {
++                    ScreenControl.removeSchedule(parseNumber(intent.getStringExtra("number")))
++                    0 to "OK: ${ScreenControl.status()}"
++                }
++                ACTION_CLEAR_SCHEDULE -> {
++                    ScreenControl.clearSchedules()
++                    0 to "OK: schedules cleared"
++                }
++                else -> null
++            }
++        } catch (e: IllegalArgumentException) {
++            1 to "ERROR: ${e.message}"
++        }
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffButton.kt b/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffButton.kt
+new file mode 100644
+index 0000000..6b02836
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffButton.kt
+@@ -0,0 +1,77 @@
++package jp.nuits.echomuse.ext
++
++import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.LayerDrawable
++import android.view.Gravity
++import android.view.View
++import android.widget.Toast
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++
++/**
++ * Adds the schedule indicator and long-press hint to the standby "screen off" button.
++ * A small mint dot is shown while any screen-off schedule is set; a long press lists them.
++ *
++ * If [follow] is given, the button copies that view's translation, scale and rotation every frame,
++ * so it moves together with the upstream standby "walk" animation without being added to its list.
++ */
++object ScreenOffButton {
++    private const val MINT = 0xFF9AF4E3.toInt()
++    private const val DOT = 12
++    private const val INSET = 5
++
++    fun <T : View> decorate(button: T, follow: View? = null): T {
++        val dot = GradientDrawable().apply {
++            shape = GradientDrawable.OVAL
++            setColor(MINT)
++            setSize(DOT, DOT)
++        }
++        val badge = LayerDrawable(arrayOf(dot)).apply {
++            setLayerGravity(0, Gravity.TOP or Gravity.END)
++            setLayerSize(0, DOT, DOT)
++            setLayerInset(0, 0, INSET, INSET, 0)
++        }
++
++        button.setOnLongClickListener {
++            Toast.makeText(button.context, ScreenControl.scheduleText(), Toast.LENGTH_LONG).show()
++            true
++        }
++
++        if (follow != null) {
++            button.viewTreeObserver.addOnPreDrawListener {
++                if (button.translationX != follow.translationX) button.translationX = follow.translationX
++                if (button.translationY != follow.translationY) button.translationY = follow.translationY
++                if (button.scaleX != follow.scaleX) button.scaleX = follow.scaleX
++                if (button.scaleY != follow.scaleY) button.scaleY = follow.scaleY
++                if (button.rotation != follow.rotation) button.rotation = follow.rotation
++                true
++            }
++        }
++
++        var job: Job? = null
++        button.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
++            override fun onViewAttachedToWindow(v: View) {
++                job?.cancel()
++                job = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
++                    ScreenControl.schedulesState.collect { list ->
++                        button.foreground = if (list.isNotEmpty()) badge else null
++                        button.contentDescription = if (list.isNotEmpty()) {
++                            "画面オフ（${ScreenControl.scheduleText()}）"
++                        } else {
++                            "画面オフ"
++                        }
++                    }
++                }
++            }
++
++            override fun onViewDetachedFromWindow(v: View) {
++                job?.cancel()
++                job = null
++            }
++        })
++        return button
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffOverlay.kt b/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffOverlay.kt
+new file mode 100644
+index 0000000..0b6be2f
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/ScreenOffOverlay.kt
+@@ -0,0 +1,63 @@
++package jp.nuits.echomuse.ext
++
++import android.app.Activity
++import android.graphics.Color
++import android.view.View
++import android.view.WindowManager
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++
++/**
++ * Full-screen black view that blanks the display while [ScreenControl.screenOff] is true.
++ * Add it as the top-most child of the activity root. Touching it wakes the screen.
++ */
++object ScreenOffOverlay {
++    fun create(activity: Activity): View {
++        val view = View(activity).apply {
++            setBackgroundColor(Color.BLACK)
++            visibility = View.GONE
++            isClickable = true
++            isFocusable = false
++            contentDescription = "画面オフ中。タッチで画面をつけます"
++            setOnClickListener { ScreenControl.wake() }
++        }
++        var job: Job? = null
++        var savedBrightness: Float? = null
++
++        fun render(off: Boolean) {
++            val window = activity.window ?: return
++            val lp = window.attributes
++            if (off) {
++                view.visibility = View.VISIBLE
++                view.bringToFront()
++                if (savedBrightness == null) savedBrightness = lp.screenBrightness
++                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
++                window.attributes = lp
++            } else {
++                view.visibility = View.GONE
++                val restore = savedBrightness ?: return
++                savedBrightness = null
++                lp.screenBrightness = restore
++                window.attributes = lp
++            }
++        }
++
++        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
++            override fun onViewAttachedToWindow(v: View) {
++                job?.cancel()
++                job = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
++                    ScreenControl.screenOff.collect { off -> render(off) }
++                }
++            }
++
++            override fun onViewDetachedFromWindow(v: View) {
++                job?.cancel()
++                job = null
++            }
++        })
++        return view
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotClient.kt b/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotClient.kt
+new file mode 100644
+index 0000000..9d9d2a2
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotClient.kt
+@@ -0,0 +1,215 @@
++package jp.nuits.echomuse.ext
++
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONArray
++import org.json.JSONObject
++import java.io.File
++import java.util.Base64
++import java.util.UUID
++import java.util.concurrent.TimeUnit
++import javax.crypto.Mac
++import javax.crypto.spec.SecretKeySpec
++
++/**
++ * SwitchBot Cloud API v1.1 client (https://api.switch-bot.com).
++ * Physical devices and IR remotes registered on a SwitchBot Hub are both controlled
++ * through the cloud, so the hub itself relays IR / BLE commands.
++ *
++ * Credentials (token + secret) are never compiled into the APK. They are set over ADB
++ * (ACTION_SET_SWITCHBOT) and stored in the app's private files dir.
++ */
++object SwitchBotClient {
++    private const val BASE_URL = "https://api.switch-bot.com"
++    private const val CRED_FILE = "switchbot.json"
++    private const val LIST_CACHE_MS = 5 * 60 * 1000L
++
++    private val http = OkHttpClient.Builder()
++        .connectTimeout(10, TimeUnit.SECONDS)
++        .readTimeout(15, TimeUnit.SECONDS)
++        .callTimeout(20, TimeUnit.SECONDS)
++        .build()
++
++    @Volatile private var token: String? = null
++    @Volatile private var secret: String? = null
++    @Volatile private var upperCaseSign = false
++    @Volatile private var cachedList: JSONObject? = null
++    @Volatile private var cachedAt = 0L
++
++    private fun credFile(filesDir: File) = File(filesDir, CRED_FILE)
++
++    @Synchronized
++    fun load(filesDir: File) {
++        if (token != null) return
++        val f = credFile(filesDir)
++        if (!f.isFile) return
++        try {
++            val j = JSONObject(f.readText(Charsets.UTF_8))
++            token = j.optString("token").ifBlank { null }
++            secret = j.optString("secret").ifBlank { null }
++        } catch (_: Exception) {
++        }
++    }
++
++    @Synchronized
++    fun saveCredentials(filesDir: File, newToken: String, newSecret: String): Result<String> {
++        val t = newToken.trim()
++        val s = newSecret.trim()
++        if (t.length < 16 || s.length < 8 || t.any { it.isWhitespace() } || s.any { it.isWhitespace() }) {
++            return Result.failure(IllegalArgumentException("SwitchBot token/secret looks invalid"))
++        }
++        return try {
++            val f = credFile(filesDir)
++            f.writeText(JSONObject().put("token", t).put("secret", s).toString(), Charsets.UTF_8)
++            f.setReadable(false, false); f.setReadable(true, true)
++            f.setWritable(false, false); f.setWritable(true, true)
++            token = t
++            secret = s
++            upperCaseSign = false
++            cachedList = null
++            Result.success("${t.take(4)}••••${t.takeLast(4)}")
++        } catch (e: Exception) {
++            Result.failure(e)
++        }
++    }
++
++    @Synchronized
++    fun clearCredentials(filesDir: File) {
++        credFile(filesDir).delete()
++        token = null
++        secret = null
++        cachedList = null
++    }
++
++    val isConfigured: Boolean
++        get() = !token.isNullOrBlank() && !secret.isNullOrBlank()
++
++    // ---- signing ----
++
++    internal fun sign(token: String, secret: String, t: String, nonce: String, upper: Boolean): String {
++        val mac = Mac.getInstance("HmacSHA256")
++        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
++        val raw = mac.doFinal((token + t + nonce).toByteArray(Charsets.UTF_8))
++        val b64 = Base64.getEncoder().encodeToString(raw)
++        return if (upper) b64.uppercase() else b64
++    }
++
++    private fun call(method: String, path: String, body: JSONObject? = null): JSONObject {
++        val tok = token ?: throw IllegalStateException("SwitchBot is not configured")
++        val sec = secret ?: throw IllegalStateException("SwitchBot is not configured")
++        var lastStatus = 0
++        // Official samples disagree on upper-casing the signature; try the current mode, then the other once.
++        for (attempt in 0..1) {
++            val upper = if (attempt == 0) upperCaseSign else !upperCaseSign
++            val t = System.currentTimeMillis().toString()
++            val nonce = UUID.randomUUID().toString()
++            val reqBody = body?.toString()?.toRequestBody("application/json; charset=utf-8".toMediaType())
++            val req = Request.Builder()
++                .url(BASE_URL + path)
++                .header("Authorization", tok)
++                .header("sign", sign(tok, sec, t, nonce, upper))
++                .header("t", t)
++                .header("nonce", nonce)
++                .header("Content-Type", "application/json; charset=utf-8")
++                .method(method, reqBody)
++                .build()
++            http.newCall(req).execute().use { resp ->
++                lastStatus = resp.code
++                val text = resp.body?.string().orEmpty()
++                if (resp.code == 401 && attempt == 0) return@use
++                if (!resp.isSuccessful) throw IllegalStateException("SwitchBot HTTP ${resp.code}")
++                val json = JSONObject(text)
++                upperCaseSign = upper
++                val sc = json.optInt("statusCode", 0)
++                if (sc != 100) {
++                    throw IllegalStateException("SwitchBot statusCode $sc: ${json.optString("message")}")
++                }
++                return json
++            }
++        }
++        throw IllegalStateException("SwitchBot HTTP $lastStatus (check token/secret)")
++    }
++
++    // ---- API ----
++
++    fun listDevices(forceRefresh: Boolean = false): JSONObject {
++        val now = System.currentTimeMillis()
++        val cached = cachedList
++        if (!forceRefresh && cached != null && now - cachedAt < LIST_CACHE_MS) return cached
++        val body = call("GET", "/v1.1/devices").optJSONObject("body") ?: JSONObject()
++        val devices = JSONArray()
++        body.optJSONArray("deviceList")?.let { arr ->
++            for (i in 0 until arr.length()) {
++                val d = arr.optJSONObject(i) ?: continue
++                devices.put(
++                    JSONObject()
++                        .put("id", d.optString("deviceId"))
++                        .put("name", d.optString("deviceName"))
++                        .put("type", d.optString("deviceType"))
++                )
++            }
++        }
++        val remotes = JSONArray()
++        body.optJSONArray("infraredRemoteList")?.let { arr ->
++            for (i in 0 until arr.length()) {
++                val d = arr.optJSONObject(i) ?: continue
++                remotes.put(
++                    JSONObject()
++                        .put("id", d.optString("deviceId"))
++                        .put("name", d.optString("deviceName"))
++                        .put("type", d.optString("remoteType"))
++                )
++            }
++        }
++        val out = JSONObject().put("devices", devices).put("infrared_remotes", remotes)
++        cachedList = out
++        cachedAt = now
++        return out
++    }
++
++    /** Resolve a device by exact id, exact name, or a unique partial name match. */
++    fun resolveDeviceId(query: String): String {
++        val q = query.trim()
++        if (q.isEmpty()) throw IllegalArgumentException("device is required")
++        val all = mutableListOf<JSONObject>()
++        val list = listDevices()
++        for (key in listOf("devices", "infrared_remotes")) {
++            val arr = list.optJSONArray(key) ?: continue
++            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { all.add(it) }
++        }
++        all.firstOrNull { it.optString("id").equals(q, ignoreCase = true) }?.let { return it.optString("id") }
++        all.firstOrNull { it.optString("name").trim().equals(q, ignoreCase = true) }?.let { return it.optString("id") }
++        val partial = all.filter { it.optString("name").contains(q, ignoreCase = true) }
++        if (partial.size == 1) return partial[0].optString("id")
++        if (partial.size > 1) {
++            throw IllegalArgumentException(
++                "ambiguous device '$q': " + partial.joinToString { it.optString("name") }
++            )
++        }
++        throw IllegalArgumentException("device not found: '$q' (call switchbot.list_devices)")
++    }
++
++    fun sendCommand(device: String, command: String, parameter: Any?, commandType: String?): JSONObject {
++        val id = resolveDeviceId(device)
++        val cmd = command.trim()
++        if (cmd.isEmpty()) throw IllegalArgumentException("command is required")
++        val type = commandType?.trim()?.ifEmpty { null } ?: "command"
++        if (type != "command" && type != "customize") {
++            throw IllegalArgumentException("command_type must be 'command' or 'customize'")
++        }
++        val body = JSONObject()
++            .put("command", cmd)
++            .put("parameter", parameter ?: "default")
++            .put("commandType", type)
++        call("POST", "/v1.1/devices/$id/commands", body)
++        return JSONObject().put("device_id", id).put("command", cmd).put("command_type", type)
++    }
++
++    fun status(device: String): JSONObject {
++        val id = resolveDeviceId(device)
++        val json = call("GET", "/v1.1/devices/$id/status")
++        return json.optJSONObject("body") ?: JSONObject()
++    }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotModule.kt b/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotModule.kt
+new file mode 100644
+index 0000000..4a65f68
+--- /dev/null
++++ b/app/src/main/java/jp/nuits/echomuse/ext/SwitchBotModule.kt
+@@ -0,0 +1,88 @@
++package jp.nuits.echomuse.ext
++
++import android.content.Context
++import android.content.Intent
++import jp.nuits.echomuse.ext.EchoMuseExtensions.command
++import jp.nuits.echomuse.ext.EchoMuseExtensions.stringParam
++import org.json.JSONObject
++
++/** Muse commands for SwitchBot devices and IR remotes via the SwitchBot Cloud API (through a SwitchBot Hub). */
++object SwitchBotModule : ExtensionModule {
++    const val ACTION_SET = "jp.nuits.echomuse.ACTION_SET_SWITCHBOT"
++    const val ACTION_CLEAR = "jp.nuits.echomuse.ACTION_CLEAR_SWITCHBOT"
++
++    override val guide = """
++- Controls the user's home appliances through their SwitchBot Hub (SwitchBot Cloud API):
++  call `switchbot.list_devices` first to learn device and infrared-remote names,
++  then `switchbot.command` to operate one (lights, air conditioner, TV, curtains, plugs, bots),
++  and `switchbot.status` to read a physical device's state (e.g. temperature, power).
++  Typical commands: `turnOn` / `turnOff`; TV `volumeAdd`, `volumeSub`, `channelAdd`, `channelSub`, `SetChannel` (parameter = channel number);
++  IR air conditioner `setAll` with parameter `"<temp>,<mode>,<fan>,on|off"` (mode 1 auto, 2 cool, 3 dry, 4 fan, 5 heat; fan 1 auto, 2 low, 3 medium, 4 high);
++  buttons outside these commands must be learned as custom buttons in the SwitchBot app and sent with command_type `customize` and the button name as command."""
++
++    override val commands: Map<String, JSONObject> by lazy {
++        val device = stringParam("SwitchBot device or infrared remote: its exact name from switchbot.list_devices (or its deviceId).")
++        mapOf(
++            "switchbot.list_devices" to command(
++                "List the user's SwitchBot devices and infrared remotes (name, id, type) registered on their SwitchBot Hub.",
++            ),
++            "switchbot.command" to command(
++                "Send a control command to a SwitchBot device or infrared remote via the SwitchBot Hub (e.g. turnOn, turnOff, setAll for air conditioners, or a learned custom button).",
++                required = mapOf(
++                    "device" to device,
++                    "command" to stringParam("Command name such as turnOn, turnOff, setAll, volumeAdd, or the custom button name when command_type is customize."),
++                ),
++                optional = mapOf(
++                    "parameter" to stringParam("Command parameter; omit or 'default' when none. Air conditioner setAll: '<temp>,<mode>,<fan>,on|off'."),
++                    "command_type" to stringParam("'command' (default) or 'customize' for learned custom IR buttons."),
++                ),
++            ),
++            "switchbot.status" to command(
++                "Read the current status of a physical SwitchBot device (e.g. Hub 2 temperature/humidity, plug power, curtain position). Infrared remotes have no status.",
++                required = mapOf("device" to device),
++            ),
++        )
++    }
++
++    override fun initialize(context: Context) {
++        SwitchBotClient.load(context.filesDir)
++    }
++
++    override fun execute(context: Context, name: String, params: JSONObject): JSONObject {
++        SwitchBotClient.load(context.filesDir)
++        if (!SwitchBotClient.isConfigured) {
++            return EchoMuseExtensions.error("SwitchBot is not configured on this Echo Show (token/secret not set)")
++        }
++        val payload = when (name) {
++            "switchbot.list_devices" -> SwitchBotClient.listDevices(forceRefresh = true)
++            "switchbot.command" -> {
++                val param: Any? = if (params.has("parameter") && !params.isNull("parameter")) params.get("parameter") else null
++                SwitchBotClient.sendCommand(
++                    params.optString("device", ""),
++                    params.optString("command", ""),
++                    param,
++                    params.optString("command_type", ""),
++                )
++            }
++            else -> SwitchBotClient.status(params.optString("device", ""))
++        }
++        return EchoMuseExtensions.ok(payload)
++    }
++
++    override fun onAdminCommand(context: Context, action: String, intent: Intent): Pair<Int, String>? =
++        when (action) {
++            ACTION_SET -> {
++                val res = SwitchBotClient.saveCredentials(
++                    context.filesDir,
++                    intent.getStringExtra("token") ?: "",
++                    intent.getStringExtra("secret") ?: "",
++                )
++                if (res.isSuccess) 0 to "OK: SwitchBot ${res.getOrNull()}" else 1 to "ERROR: ${res.exceptionOrNull()?.message}"
++            }
++            ACTION_CLEAR -> {
++                SwitchBotClient.clearCredentials(context.filesDir)
++                0 to "OK: SwitchBot credentials cleared"
++            }
++            else -> null
++        }
++}
+diff --git a/app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt b/app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt
+index 2295521..c854502 100644
+--- a/app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt
++++ b/app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt
+@@ -297,6 +297,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
+         }
+         refreshStateFromDisk()
+         ensureBackgroundLoops()
++        jp.nuits.echomuse.ext.EchoMuseExtensions.initialize(ctx) // echo-muse-addons
+     }
+ 
+     fun refreshPermissions() {
+@@ -2016,7 +2017,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
+             version = MuseApi.APP_VERSION,
+             modelId = "echo-show-5-cronos",
+             modelName = "Amazon Echo Show 5 2nd Gen",
+-            guide = DEVICE_GUIDE_MD,
++            guide = DEVICE_GUIDE_MD + jp.nuits.echomuse.ext.EchoMuseExtensions.guide(), // echo-muse-addons
+             commands = mapOf(
+                 "device.health" to healthCmd,
+                 "display.card" to cardCmd,
+@@ -2025,7 +2026,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
+             ) + MediaControls.descriptions.mapValues { (_, description) ->
+                 JSONObject().put("description", description)
+                     .put("required", JSONObject()).put("optional", JSONObject())
+-            },
++            } + jp.nuits.echomuse.ext.EchoMuseExtensions.commands(), // echo-muse-addons
+         )
+     }
+ 
+@@ -2051,6 +2052,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
+         onBeforeStateUpdateForTest: (() -> Unit)? = null,
+     ): JSONObject {
+         return when (name) {
++            in jp.nuits.echomuse.ext.EchoMuseExtensions.commandNames -> { // echo-muse-addons
++                if (ownerKey == null || store?.pairingMatchesOwner(ownerKey) != true) {
++                    return JSONObject().put("ok", false).put("error", "unpaired")
++                }
++                val ctx = appContext ?: return JSONObject().put("ok", false).put("error", "device unavailable")
++                jp.nuits.echomuse.ext.EchoMuseExtensions.execute(ctx, name, params)
++            }
+             in MediaControls.descriptions -> {
+                 if (ownerKey == null || store?.pairingMatchesOwner(ownerKey) != true) {
+                     return JSONObject().put("ok", false).put("error", "unpaired")
+@@ -2389,6 +2397,10 @@ class AdminCommandReceiver : BroadcastReceiver() {
+                 resultCode = 0
+                 resultData = "OK: preview=$mode"
+             }
++            else -> jp.nuits.echomuse.ext.EchoMuseExtensions.onAdminCommand(context, intent)?.let { (code, data) -> // echo-muse-addons
++                resultCode = code
++                resultData = data
++            }
+         }
+     }
+ }
+diff --git a/app/src/main/java/jp/nuits/echomuse/ui/MainActivity.kt b/app/src/main/java/jp/nuits/echomuse/ui/MainActivity.kt
+index 191ae10..61f49e9 100644
+--- a/app/src/main/java/jp/nuits/echomuse/ui/MainActivity.kt
++++ b/app/src/main/java/jp/nuits/echomuse/ui/MainActivity.kt
+@@ -536,6 +536,7 @@ class MainActivity : Activity() {
+         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
++        rootFrame.addView(jp.nuits.echomuse.ext.ScreenOffOverlay.create(this), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) // echo-muse-addons
+ 
+         setContentView(rootFrame)
+         updateClockText()
+@@ -575,6 +576,7 @@ class MainActivity : Activity() {
+     }
+ 
+     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        if (jp.nuits.echomuse.ext.ScreenControl.consumeTouch(event.actionMasked)) return true // echo-muse-addons
+         if (event.actionMasked == MotionEvent.ACTION_DOWN) walk.touch(true)
+         val handled = super.dispatchTouchEvent(event)
+         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+@@ -624,13 +626,15 @@ class MainActivity : Activity() {
+         }
+         panel.place(brand, 40, 28, 310, 54)
+         standbyNightBtn = roundButton(R.drawable.ic_moon, "夜間モード") { EchoMuseRuntime.toggleNightDim() }
+-        panel.place(standbyNightBtn, 356, 28, 54, 54)
++        panel.place(standbyNightBtn, 424, 28, 54, 54) // echo-muse-addons: moved from 356
+         val gear = roundButton(R.drawable.ic_gear, "設定") {
+             walk.stop()
+             renderSettings(EchoMuseRuntime.state.value)
+             settingsOverlay.visibility = View.VISIBLE
+         }
+-        panel.place(gear, 424, 28, 54, 54)
++        panel.place(gear, 492, 28, 54, 54) // echo-muse-addons: moved from 424
++        val screenOffBtn = jp.nuits.echomuse.ext.ScreenOffButton.decorate(roundButton(R.drawable.ic_screen_off, "画面オフ") { jp.nuits.echomuse.ext.ScreenControl.turnOff() }, follow = standbyNightBtn) // echo-muse-addons
++        panel.place(screenOffBtn, 356, 28, 54, 54) // echo-muse-addons
+         val clock = FrameLayout(context).apply {
+             clockTextView = label("", 144).apply {
+                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+diff --git a/app/src/main/java/jp/nuits/echomuse/ui/StandbyMotion.kt b/app/src/main/java/jp/nuits/echomuse/ui/StandbyMotion.kt
+index 20389ab..5f8c2ae 100644
+--- a/app/src/main/java/jp/nuits/echomuse/ui/StandbyMotion.kt
++++ b/app/src/main/java/jp/nuits/echomuse/ui/StandbyMotion.kt
+@@ -74,7 +74,7 @@ internal class StandbyMotion(
+             talk.move(442 * x, 35 * lift, 1 - .4f * lift, 0f)
+             order.forEachIndexed { i, icon ->
+                 val u = ((t - .045f * i) / .91f).coerceIn(0f, 1f)
+-                icon.move(442 * (if (left) u else 1 - u), -14 * lift + 5 * hop,
++                icon.move(374 * (if (left) u else 1 - u), -14 * lift + 5 * hop, // echo-muse-addons: 442 -> 374 so the wider button row stays on screen
+                     1 - .2f * lift, 6 * hop)
+             }
+         }
+diff --git a/app/src/main/res/drawable/ic_screen_off.xml b/app/src/main/res/drawable/ic_screen_off.xml
+new file mode 100644
+index 0000000..32d30b3
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_screen_off.xml
+@@ -0,0 +1,5 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:strokeColor="#ffffff" android:strokeWidth="1.9" android:strokeLineCap="round"
++        android:strokeLineJoin="round" android:pathData="M4 5h16v11H4ZM9 20h6M12 16v4M3 3l18 18" />
++</vector>
+diff --git a/app/src/test/java/jp/nuits/echomuse/ext/EchoMuseExtensionsTest.kt b/app/src/test/java/jp/nuits/echomuse/ext/EchoMuseExtensionsTest.kt
+new file mode 100644
+index 0000000..1da1460
+--- /dev/null
++++ b/app/src/test/java/jp/nuits/echomuse/ext/EchoMuseExtensionsTest.kt
+@@ -0,0 +1,125 @@
++package jp.nuits.echomuse.ext
++
++import jp.nuits.echomuse.service.EchoMuseRuntime
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Test
++import java.time.DayOfWeek
++
++class EchoMuseExtensionsTest {
++    @Test fun registersAddonCommandsWithUpstreamOnes() {
++        val registered = EchoMuseRuntime.buildDeviceDescription("test").registerMessage("1")
++            .getJSONObject("params").getJSONObject("commands_v2")
++        for (name in EchoMuseExtensions.commandNames) {
++            assertTrue(name, registered.has(name))
++        }
++        assertTrue(registered.has("device.health"))
++        assertTrue(registered.has("display.set_brightness"))
++        assertTrue(EchoMuseExtensions.commandNames.containsAll(
++            listOf("switchbot.command", "homeassistant.call", "display.screen_off", "display.add_off_schedule")
++        ))
++    }
++
++    @Test fun addonCommandsRejectUnpairedCallers() {
++        for (name in EchoMuseExtensions.commandNames) {
++            val res = EchoMuseRuntime.executeDeviceCommand(name, org.json.JSONObject())
++            assertEquals(name, "unpaired", res.getString("error"))
++        }
++    }
++
++    @Test fun parsesScheduleTimes() {
++        assertEquals(23 * 60, ScreenControl.parse("23:00"))
++        assertEquals(7 * 60 + 5, ScreenControl.parse("7:05"))
++        assertEquals("07:05", ScreenControl.format(7 * 60 + 5))
++        for (bad in listOf("24:00", "7", "07:60", "", "ab:cd")) {
++            try {
++                ScreenControl.parse(bad)
++                fail("accepted $bad")
++            } catch (_: IllegalArgumentException) {
++            }
++        }
++    }
++
++    @Test fun overnightScheduleWindow() {
++        val s = ScreenControl.Schedule(23 * 60, 7 * 60)
++        assertTrue(s.contains(DayOfWeek.MONDAY, 23 * 60))
++        assertTrue(s.contains(DayOfWeek.TUESDAY, 2 * 60))
++        assertFalse(s.contains(DayOfWeek.TUESDAY, 7 * 60))
++        assertFalse(s.contains(DayOfWeek.TUESDAY, 12 * 60))
++        val day = ScreenControl.Schedule(9 * 60, 17 * 60)
++        assertTrue(day.contains(DayOfWeek.SUNDAY, 12 * 60))
++        assertFalse(day.contains(DayOfWeek.SUNDAY, 18 * 60))
++    }
++
++    @Test fun scheduleDaysApplyToTheStartDay() {
++        // Friday-night window keeps going into Saturday morning, but does not start on Saturday night.
++        val fri = ScreenControl.Schedule(23 * 60, 7 * 60, ScreenControl.parseDays("fri"))
++        assertTrue(fri.contains(DayOfWeek.FRIDAY, 23 * 60 + 30))
++        assertTrue(fri.contains(DayOfWeek.SATURDAY, 6 * 60))
++        assertFalse(fri.contains(DayOfWeek.SATURDAY, 23 * 60 + 30))
++        assertFalse(fri.contains(DayOfWeek.FRIDAY, 6 * 60))
++        val weekdays = ScreenControl.Schedule(13 * 60, 14 * 60, ScreenControl.parseDays("weekdays"))
++        assertTrue(weekdays.contains(DayOfWeek.WEDNESDAY, 13 * 60 + 10))
++        assertFalse(weekdays.contains(DayOfWeek.SUNDAY, 13 * 60 + 10))
++    }
++
++    @Test fun parsesAndFormatsDays() {
++        assertTrue(ScreenControl.parseDays(null).isEmpty())
++        assertTrue(ScreenControl.parseDays("daily").isEmpty())
++        assertEquals("weekdays", ScreenControl.formatDaysEn(ScreenControl.parseDays("weekdays")))
++        assertEquals("土日", ScreenControl.formatDaysJa(ScreenControl.parseDays("sat,sun")))
++        assertEquals("月・水・金", ScreenControl.formatDaysJa(ScreenControl.parseDays("monday, wed, fri")))
++        assertTrue(ScreenControl.parseDays("weekdays,weekends").isEmpty())
++        try {
++            ScreenControl.parseDays("someday")
++            fail("accepted someday")
++        } catch (_: IllegalArgumentException) {
++        }
++    }
++
++    @Test fun keepsAtMostThreeSchedules() {
++        ScreenControl.clearSchedules()
++        ScreenControl.addSchedule("23:00", "07:00", null)
++        ScreenControl.addSchedule("13:00", "14:00", "weekdays")
++        ScreenControl.addSchedule("09:00", "10:00", "sat")
++        try {
++            ScreenControl.addSchedule("01:00", "02:00", null)
++            fail("accepted a fourth schedule")
++        } catch (_: IllegalArgumentException) {
++        }
++        assertEquals("土 09:00〜10:00", ScreenControl.removeSchedule(3).label())
++        assertEquals(2, ScreenControl.schedules.size)
++        assertTrue(ScreenControl.scheduleText().contains("2. 平日 13:00〜14:00"))
++        ScreenControl.clearSchedules()
++        assertTrue(ScreenControl.schedules.isEmpty())
++    }
++
++    @Test fun homeAssistantUrlRules() {
++        assertEquals("http://192.168.1.20:8123", HomeAssistantClient.normalizeUrl("http://192.168.1.20:8123/"))
++        assertEquals("http://homeassistant.local:8123", HomeAssistantClient.normalizeUrl(" http://HomeAssistant.local:8123 "))
++        assertEquals("https://ha.example.com", HomeAssistantClient.normalizeUrl("https://ha.example.com"))
++        for (bad in listOf("http://ha.example.com", "http://8.8.8.8:8123", "ftp://192.168.1.2", "http://192.168.1.2/api", "192.168.1.2")) {
++            try {
++                HomeAssistantClient.normalizeUrl(bad)
++                fail("accepted $bad")
++            } catch (_: IllegalArgumentException) {
++            }
++        }
++        assertTrue(HomeAssistantClient.isLocalHost("10.0.0.5"))
++        assertTrue(HomeAssistantClient.isLocalHost("172.20.1.1"))
++        assertFalse(HomeAssistantClient.isLocalHost("172.32.1.1"))
++        assertTrue(HomeAssistantClient.isLocalHost("homeassistant"))
++    }
++
++    @Test fun switchBotSignatureMatchesHmacSha256Base64() {
++        // HMAC-SHA256("secret", "token" + "1700000000000" + "nonce"), base64.
++        val sign = SwitchBotClient.sign("token", "secret", "1700000000000", "nonce", upper = false)
++        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
++        mac.init(javax.crypto.spec.SecretKeySpec("secret".toByteArray(), "HmacSHA256"))
++        val expected = java.util.Base64.getEncoder().encodeToString(mac.doFinal("token1700000000000nonce".toByteArray()))
++        assertEquals(expected, sign)
++        assertEquals(expected.uppercase(), SwitchBotClient.sign("token", "secret", "1700000000000", "nonce", upper = true))
++    }
++}
+diff --git a/scripts/set-homeassistant.ps1 b/scripts/set-homeassistant.ps1
+new file mode 100644
+index 0000000..abb906c
+--- /dev/null
++++ b/scripts/set-homeassistant.ps1
+@@ -0,0 +1,36 @@
++﻿param(
++    [Parameter(Mandatory = $true, Position = 0)]
++    [string]$Url
++)
++
++$ErrorActionPreference = 'Stop'
++
++$adbCmd = Get-Command adb -ErrorAction SilentlyContinue
++$adb = if ($adbCmd) { $adbCmd.Source } else { "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" }
++if (-not (Test-Path $adb)) {
++    throw "adb.exe が見つかりません。Android SDK platform-tools を確認してください。"
++}
++
++$u = $Url.Trim().TrimEnd('/')
++if ($u -notmatch '^https?://[^/\s]+$') {
++    throw "URL は http://<IPアドレスまたはホスト名>:8123 の形で指定してください（末尾にパスを付けない）。"
++}
++
++$secure = Read-Host -Prompt "Home Assistant の長期アクセストークンを入力してください" -AsSecureString
++$t = [System.Net.NetworkCredential]::new('', $secure).Password.Trim()
++$secure.Dispose()
++if ($t -notmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') {
++    throw "トークンの形式が不正です（Home Assistant の長期アクセストークンを指定してください）。"
++}
++
++try {
++    Write-Host "Echo Show 5 の Echo Muse へ Home Assistant のトークンを送信しています..."
++    $out = (& $adb shell "am broadcast -a jp.nuits.echomuse.ACTION_SET_HOMEASSISTANT -n jp.nuits.echomuse/.service.AdminCommandReceiver --es url '$u' --es token '$t'") -join "`n"
++} finally {
++    Remove-Variable t -ErrorAction SilentlyContinue
++}
++Write-Host $out
++if ($out -notmatch 'result=0') {
++    throw "Home Assistant の設定に失敗しました: $out"
++}
++Write-Host "完了しました。Echo を再起動すると Muse から homeassistant.list / homeassistant.call が使えます。"
+diff --git a/scripts/set-switchbot.ps1 b/scripts/set-switchbot.ps1
+new file mode 100644
+index 0000000..e6065c5
+--- /dev/null
++++ b/scripts/set-switchbot.ps1
+@@ -0,0 +1,29 @@
++﻿param(
++    [Parameter(Mandatory = $true, Position = 0)]
++    [string]$Token,
++
++    [Parameter(Mandatory = $true, Position = 1)]
++    [string]$Secret
++)
++
++$ErrorActionPreference = 'Stop'
++
++$adbCmd = Get-Command adb -ErrorAction SilentlyContinue
++$adb = if ($adbCmd) { $adbCmd.Source } else { "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" }
++if (-not (Test-Path $adb)) {
++    throw "adb.exe が見つかりません。Android SDK platform-tools を確認してください。"
++}
++
++$t = $Token.Trim()
++$s = $Secret.Trim()
++if ($t -notmatch '^[A-Za-z0-9]+$' -or $s -notmatch '^[A-Za-z0-9]+$') {
++    throw "トークンまたはシークレットの形式が不正です（英数字のみのはずです）。"
++}
++
++Write-Host "Echo Show 5 の Echo Muse へ SwitchBot のトークンとシークレットを送信しています..."
++$out = (& $adb shell "am broadcast -a jp.nuits.echomuse.ACTION_SET_SWITCHBOT -n jp.nuits.echomuse/.service.AdminCommandReceiver --es token '$t' --es secret '$s'") -join "`n"
++Write-Host $out
++if ($out -notmatch 'result=0') {
++    throw "SwitchBot の設定に失敗しました: $out"
++}
++Write-Host "完了しました。Echo Muse を再起動すると Muse に SwitchBot の操作が登録されます。"
