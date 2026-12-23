@@ -28,7 +28,7 @@ echo-muse 本体は含みません。手元に clone した echo-muse にこの�
 
 | 項目 | 内容 |
 | --- | --- |
-| echo-muse | `e04f9d6`（2026-12-21）で動作確認 |
+| echo-muse | `f140e3a`（2026-12-23、muse-gadget-android v0.1.0）で動作確認 |
 | 端末 | Echo Show 5 第2世代（cronos）+ LineageOS 18.1 |
 
 echo-muse が更新されてパッチが当たらなくなった場合は、Issue でお知らせください。
@@ -47,7 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\apply.ps1 -EchoMuse ..\echo-m
 
 `scripts/apply.ps1` は、echo-muse の今のコミットから `echo-muse-addons` ブランチを作ってパッチを当て、`-Build` でビルド（テストも実行）、`-Install` で adb インストールまで行います。echo-muse に未コミットの変更があるときは何もせずに止まります。
 
-動作確認済みのコミットに当てたい場合は、先に echo-muse で `git checkout e04f9d6` してから実行してください。
+動作確認済みのコミットに当てたい場合は、先に echo-muse で `git checkout f140e3a` してから実行してください。
 
 手で当てる場合：
 
@@ -110,6 +110,7 @@ adb shell am broadcast -a jp.nuits.echomuse.ACTION_CLEAR_HOMEASSISTANT -n jp.nui
 ## パッチの中身
 
 追加機能はすべて新しいファイルにまとめ、echo-muse の元のファイルは `// echo-muse-addons` の印を付けた数行だけを変更しています。
+コマンドは muse-gadget-android の `Command` API で登録し、ペアリングの確認は echo-muse 本体と同じ仕組みを使います。通信には Android 標準の `HttpURLConnection` を使い、依存ライブラリは追加していません。
 
 **新しく追加するファイル**
 
@@ -123,11 +124,12 @@ adb shell am broadcast -a jp.nuits.echomuse.ACTION_CLEAR_HOMEASSISTANT -n jp.nui
 | ファイル | 変更内容 |
 | --- | --- |
 | `app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt` | 追加コマンドの登録・実行、adb 設定の受け付け、初期化の呼び出し |
+| `app/src/test/java/jp/nuits/echomuse/service/DeviceControlsTest.kt` | 登録されるコマンド一覧の期待値に追加コマンドを含める |
 | `app/src/main/java/jp/nuits/echomuse/ui/MainActivity.kt` | 画面オフボタンの追加（焼き付き防止の動きでは夜間モードボタンと一緒に動く）と、夜間モード・設定ボタンの位置変更、黒画面、タッチで画面をつける処理 |
 | `app/src/main/java/jp/nuits/echomuse/ui/StandbyMotion.kt` | 焼き付き防止の動きで、上のボタン列の移動量を 442px → 374px に変更 |
 | `app/src/main/AndroidManifest.xml` | `android:usesCleartextTraffic="true"`（ローカルの Home Assistant に http で接続するため。http を許すのはアプリ側でローカルアドレスに限定） |
 
-Apache License 2.0 の部分（`protocol/`、`rtc/`、ウェイクワードのライブラリなど）は変更していません。
+Muse との通信部分（muse-gadget-android）は変更していません。
 
 ## セキュリティ
 
